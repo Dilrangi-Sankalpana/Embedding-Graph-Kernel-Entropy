@@ -3,11 +3,14 @@ from collections import defaultdict
 import logging
 import os
 import pickle
+import string
 import numpy as np
 import networkx as nx
 import kle.utils
 import wandb
 import torch
+
+from sentence_transformers import SentenceTransformer
 
 from analyze_results import analyze_run
 from uncertainty.data.data_utils import load_ds
@@ -25,6 +28,7 @@ from uncertainty.uncertainty_measures.semantic_entropy import EntailmentGPT4Turb
 from uncertainty.uncertainty_measures.semantic_entropy import EntailmentLlama
 from uncertainty.uncertainty_measures.kernel_uncertainty import get_entailment_graph
 from uncertainty.uncertainty_measures.kernel_uncertainty import get_semantic_ids_graph
+from uncertainty.uncertainty_measures.kernel_uncertainty import get_embedding_graph
 from uncertainty.uncertainty_measures import p_true as p_true_utils
 from uncertainty.utils import utils
 
@@ -42,6 +46,7 @@ HEAT_T_RANGE = np.arange(0.1, 0.71, 0.1)
 MATERN_KAPPA_RANGE = [1.0, 2.0, 3.0]
 MATERN_NU_RANGE = [1.0, 2.0, 3.0]
 
+SBERT_MODEl = None
 
 def get_from_sem_to_sentence_id(ordered_ids):
     from_sem_to_sentence_id = defaultdict(list)
@@ -345,6 +350,14 @@ def main(args):
 
     def is_answerable(generation):
         return len(generation['reference']['answers']['text']) > 0
+    
+
+    global sbert_model
+    if sbert_model is None:
+        sbert_model = SentenceTransformer(
+            "BAAI/bge-large-en-v1.5",
+            device="cuda" if torch.cuda.is_available() else "cpu",
+        )
 
     # Loop over datapoints and compute validation embeddings and entropies.
     for idx, tid in enumerate(validation_generations):
@@ -406,6 +419,26 @@ def main(args):
                 strict_entailment=args.strict_entailment, example=example)
             result_dict['semantic_ids'].append(semantic_ids)
 
+            def preprocess(text):
+                text = (text or "").lower()
+                text = text.translate(str.maketrans('', '', string.punctuation))
+                return text.strip()
+            
+            processed = [
+                f"question: {question} answer: {preprocess(s)}"
+                for s in responses
+            ]
+
+            with torch.inference_mode():
+                embeddings_t = sbert_model.encode(
+                    processed,
+                    convert_to_tensor=True,
+                    normalize_embeddings=False,
+                    show_progress_bar=False
+                )
+
+            embeddings = [embeddings_t[i] for i in range(embeddings_t.shape[0])]
+
             # Compute entropy from frequencies of cluster assignments.
             entropies['cluster_assignment_entropy'].append(cluster_assignment_entropy(semantic_ids))
 
@@ -438,8 +471,18 @@ def main(args):
                 responses, model=entailment_model,
                 example=example, is_weighted=True, weight_strategy="deberta"
             )
-            for k, value in all_graph_entropies(weighted_graph):
+            for k, value in all_graph_entropies(weighted_graph_deberta):
                 entropies[f"weighted_deberta_{k}"].append(value)
+
+            # Proposed approach: RBF kernel on SBERT embeddings.
+            for current_sigma in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]:
+                embeddings_graph = get_embedding_graph(embeddings, sigma=current_sigma)
+                for k, value in all_graph_entropies(embeddings_graph):
+                    entropies[f"embeddings_{k}_rbf_sigma_{current_sigma}"].append(value)
+                    
+                result_dict["graphs"].append({
+                    f"embeddings_graph_rbf_sigma_{current_sigma}": embeddings_graph
+                })    
 
             semantic_graph = get_semantic_ids_graph(
                 responses, semantic_ids=semantic_ids, ordered_ids=unique_ids, model=entailment_model,
@@ -461,6 +504,7 @@ def main(args):
                 "graph": graph,
                 "semantic_graph": semantic_graph,
                 "weighted_graph": weighted_graph,
+                "weighted_graph_deberta": weighted_graph_deberta,
             })
 
             # pylint: disable=invalid-name

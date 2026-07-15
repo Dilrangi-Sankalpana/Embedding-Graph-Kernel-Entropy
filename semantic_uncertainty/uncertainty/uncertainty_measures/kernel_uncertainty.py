@@ -6,6 +6,7 @@ from collections import defaultdict
 import numpy as np
 import wandb
 import torch
+import math
 import networkx as nx
 import torch.nn.functional as F
 
@@ -93,4 +94,24 @@ def get_semantic_ids_graph(strings_list, model, semantic_ids, ordered_ids, stric
     G = nx.Graph()
     G.add_nodes_from(nodes)
     G.add_weighted_edges_from([(i, j, w) for (i, j), w in weights.items()])
+    return G
+
+
+def get_embedding_graph(embeddings, sigma: float | None = None):
+    """
+    Full weighted graph using RBF based() weights.
+    """
+    n = len(embeddings)
+    nodes = range(n)
+
+    edges = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            dist_sq = torch.sum((embeddings[i] - embeddings[j]) ** 2).item()
+            w = np.exp(- dist_sq / (2*sigma**2))
+            edges.append((i, j, w))
+
+    G = nx.Graph()
+    G.add_nodes_from(nodes)
+    G.add_weighted_edges_from(edges)
     return G
